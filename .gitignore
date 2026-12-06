@@ -1,0 +1,26 @@
+# Release & build artifacts
+release-artifacts/
+dist/
+bin/
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+/tokencost-guard
+
+# Test & coverage outputs
+*.test
+*.out
+coverage.txt
+
+# Local runtime telemetry directories
+.tokencost/
+.tokencost-guard/
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
