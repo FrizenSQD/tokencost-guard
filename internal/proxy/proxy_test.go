@@ -1,6 +1,7 @@
 package proxy
 
 import (
+	"bufio"
 	"bytes"
 	"compress/gzip"
 	"encoding/json"
@@ -332,5 +333,69 @@ func TestProxyHandlesGzipAndUpstreamErrors(t *testing.T) {
 	defer resp2.Body.Close()
 	if resp2.StatusCode != http.StatusBadGateway {
 		t.Errorf("status on dead upstream = %d, want 502", resp2.StatusCode)
+	}
+}
+
+func TestProxySSEStreamsImmediatelyAndRecordsUsageOnce(t *testing.T) {
+	releaseSecond := make(chan struct{})
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		flusher, ok := w.(http.Flusher)
+		if !ok {
+			t.Error("upstream ResponseWriter is not http.Flusher")
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+
+		_, _ = io.WriteString(w, "data: {\"model\":\"gpt-4o\",\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n")
+		flusher.Flush()
+
+		// Block until client confirms receipt of first SSE event.
+		select {
+		case <-releaseSecond:
+		case <-time.After(3 * time.Second):
+			return
+		}
+
+		_, _ = io.WriteString(w, "data: {\"model\":\"gpt-4o\",\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":50}}\n\n")
+		_, _ = io.WriteString(w, "data: [DONE]\n\n")
+		flusher.Flush()
+	}))
+	defer upstream.Close()
+
+	now := time.Date(2026, 7, 1, 12, 0, 0, 0, time.UTC)
+	gp, led, _ := newTestProxySetup(t, upstream.URL, now)
+	proxySrv := httptest.NewServer(gp)
+	defer proxySrv.Close()
+
+	resp, err := http.Post(proxySrv.URL+"/v1/chat/completions", "application/json", strings.NewReader(`{"model":"gpt-4o","stream":true}`))
+	if err != nil {
+		t.Fatalf("SSE request failed: %v", err)
+	}
+	defer resp.Body.Close()
+
+	reader := bufio.NewReader(resp.Body)
+	firstLineCh := make(chan string, 1)
+	go func() {
+		line, _ := reader.ReadString('\n')
+		firstLineCh <- line
+	}()
+
+	select {
+	case line := <-firstLineCh:
+		if !strings.Contains(line, `"content":"hi"`) {
+			t.Fatalf("unexpected first SSE line: %q", line)
+		}
+	case <-time.After(1500 * time.Millisecond):
+		t.Fatal("timed out waiting for first SSE event before second event was sent (proxy buffered stream)")
+	}
+
+	// Now allow upstream to send the second event with usage and finish.
+	close(releaseSecond)
+	_, _ = io.ReadAll(reader)
+	_ = resp.Body.Close()
+
+	if led.Count() != 1 {
+		t.Fatalf("expected exactly 1 ledger entry after SSE stream completion, got %d", led.Count())
 	}
 }

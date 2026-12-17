@@ -14,6 +14,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/FrizenSQD/tokencost-guard/internal/budget"
@@ -101,7 +102,8 @@ func New(opts Options) (*GuardProxy, error) {
 	}
 
 	gp.rp = &httputil.ReverseProxy{
-		Transport: opts.Transport,
+		Transport:     opts.Transport,
+		FlushInterval: -1,
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			pr.SetURL(gp.upstream)
 			pr.Out.Host = gp.upstream.Host
@@ -197,6 +199,96 @@ func (p *GuardProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	p.rp.ServeHTTP(w, reqClone.WithContext(ctx))
 }
 
+func (p *GuardProxy) recordUsage(resp *http.Response, meta callMeta, finishedAt time.Time, latencyMs int64, usage UsageRecord, setHeaders bool) {
+	if !usage.Found {
+		return
+	}
+	model := usage.Model
+	if model == "" {
+		model = meta.RequestModel
+	}
+	if model == "" {
+		model = "unknown"
+	}
+
+	breakdown, err := p.catalog.Calculate(model, usage.InputTokens, usage.CachedInputTokens, usage.OutputTokens)
+	if err != nil {
+		return
+	}
+
+	provider := usage.Provider
+	if provider == "" || provider == "custom" || provider == "unknown" {
+		if breakdown.Provider != "" && breakdown.Provider != "custom" {
+			provider = breakdown.Provider
+		} else if meta.RequestProvider != "" {
+			provider = meta.RequestProvider
+		} else {
+			provider = pricing.InferProvider(model)
+		}
+	}
+
+	entry := ledger.Entry{
+		Timestamp:         finishedAt,
+		Provider:          provider,
+		Model:             model,
+		Project:           meta.Project,
+		Endpoint:          meta.Endpoint,
+		InputTokens:       breakdown.InputTokens,
+		CachedInputTokens: breakdown.CachedInputTokens,
+		OutputTokens:      breakdown.OutputTokens,
+		TotalTokens:       breakdown.TotalTokens,
+		InputCostUSD:      breakdown.InputCostUSD,
+		CachedCostUSD:     breakdown.CachedInputCostUSD,
+		OutputCostUSD:     breakdown.OutputCostUSD,
+		TotalCostUSD:      breakdown.TotalCostUSD,
+		LatencyMs:         latencyMs,
+		StatusCode:        resp.StatusCode,
+		Source:            "proxy",
+	}
+	if _, appendErr := p.ledger.Append(entry); appendErr == nil && setHeaders {
+		resp.Header.Set("X-TokenCost-Model", model)
+		resp.Header.Set("X-TokenCost-USD", strconv.FormatFloat(breakdown.TotalCostUSD, 'f', 6, 64))
+		resp.Header.Set("X-TokenCost-Tokens", strconv.FormatInt(breakdown.TotalTokens, 10))
+	}
+}
+
+type sseInspectReadCloser struct {
+	rc       io.ReadCloser
+	buf      bytes.Buffer
+	maxBytes int
+	once     sync.Once
+	onDone   func([]byte)
+}
+
+func (s *sseInspectReadCloser) Read(p []byte) (int, error) {
+	n, err := s.rc.Read(p)
+	if n > 0 && s.buf.Len() < s.maxBytes {
+		remain := s.maxBytes - s.buf.Len()
+		if n < remain {
+			remain = n
+		}
+		_, _ = s.buf.Write(p[:remain])
+	}
+	if errors.Is(err, io.EOF) {
+		s.finalize()
+	}
+	return n, err
+}
+
+func (s *sseInspectReadCloser) Close() error {
+	err := s.rc.Close()
+	s.finalize()
+	return err
+}
+
+func (s *sseInspectReadCloser) finalize() {
+	s.once.Do(func() {
+		if s.onDone != nil {
+			s.onDone(s.buf.Bytes())
+		}
+	})
+}
+
 func (p *GuardProxy) modifyResponse(resp *http.Response) error {
 	meta, _ := resp.Request.Context().Value(ctxKey{}).(callMeta)
 	finishedAt := p.now()
@@ -206,6 +298,29 @@ func (p *GuardProxy) modifyResponse(resp *http.Response) error {
 	}
 
 	resp.Header.Set("X-TokenCost-Guard", "active")
+
+	ct := strings.ToLower(resp.Header.Get("Content-Type"))
+	if strings.Contains(ct, "text/event-stream") && resp.Body != nil {
+		// Stream SSE chunks to client immediately (via ReverseProxy FlushInterval: -1)
+		// while capturing up to maxResponseInspectBytes to record usage once on stream completion.
+		resp.Body = &sseInspectReadCloser{
+			rc:       resp.Body,
+			maxBytes: maxResponseInspectBytes,
+			onDone: func(captured []byte) {
+				if resp.StatusCode >= 200 && resp.StatusCode < 300 && len(captured) > 0 {
+					endTime := p.now()
+					totalLatency := endTime.Sub(meta.StartedAt).Milliseconds()
+					if totalLatency < 0 {
+						totalLatency = 0
+					}
+					usage := ExtractUsageFromSSE(captured, meta.RequestModel, meta.RequestProvider)
+					p.recordUsage(resp, meta, endTime, totalLatency, usage, false)
+				}
+			},
+		}
+		p.attachBudgetHeaders(resp.Header, finishedAt)
+		return nil
+	}
 
 	var rawBody []byte
 	if resp.Body != nil {
@@ -243,61 +358,8 @@ func (p *GuardProxy) modifyResponse(resp *http.Response) error {
 	}
 
 	if resp.StatusCode >= 200 && resp.StatusCode < 300 && len(inspectBody) > 0 {
-		ct := strings.ToLower(resp.Header.Get("Content-Type"))
-		var usage UsageRecord
-		if strings.Contains(ct, "text/event-stream") {
-			usage = ExtractUsageFromSSE(inspectBody, meta.RequestModel, meta.RequestProvider)
-		} else {
-			usage = ExtractUsageFromJSON(inspectBody, meta.RequestModel, meta.RequestProvider)
-		}
-
-		if usage.Found {
-			model := usage.Model
-			if model == "" {
-				model = meta.RequestModel
-			}
-			if model == "" {
-				model = "unknown"
-			}
-
-			breakdown, err := p.catalog.Calculate(model, usage.InputTokens, usage.CachedInputTokens, usage.OutputTokens)
-			if err == nil {
-				provider := usage.Provider
-				if provider == "" || provider == "custom" || provider == "unknown" {
-					if breakdown.Provider != "" && breakdown.Provider != "custom" {
-						provider = breakdown.Provider
-					} else if meta.RequestProvider != "" {
-						provider = meta.RequestProvider
-					} else {
-						provider = pricing.InferProvider(model)
-					}
-				}
-
-				entry := ledger.Entry{
-					Timestamp:         finishedAt,
-					Provider:          provider,
-					Model:             model,
-					Project:           meta.Project,
-					Endpoint:          meta.Endpoint,
-					InputTokens:       breakdown.InputTokens,
-					CachedInputTokens: breakdown.CachedInputTokens,
-					OutputTokens:      breakdown.OutputTokens,
-					TotalTokens:       breakdown.TotalTokens,
-					InputCostUSD:      breakdown.InputCostUSD,
-					CachedCostUSD:     breakdown.CachedInputCostUSD,
-					OutputCostUSD:     breakdown.OutputCostUSD,
-					TotalCostUSD:      breakdown.TotalCostUSD,
-					LatencyMs:         latencyMs,
-					StatusCode:        resp.StatusCode,
-					Source:            "proxy",
-				}
-				if _, appendErr := p.ledger.Append(entry); appendErr == nil {
-					resp.Header.Set("X-TokenCost-Model", model)
-					resp.Header.Set("X-TokenCost-USD", strconv.FormatFloat(breakdown.TotalCostUSD, 'f', 6, 64))
-					resp.Header.Set("X-TokenCost-Tokens", strconv.FormatInt(breakdown.TotalTokens, 10))
-				}
-			}
-		}
+		usage := ExtractUsageFromJSON(inspectBody, meta.RequestModel, meta.RequestProvider)
+		p.recordUsage(resp, meta, finishedAt, latencyMs, usage, true)
 	}
 
 	p.attachBudgetHeaders(resp.Header, finishedAt)
